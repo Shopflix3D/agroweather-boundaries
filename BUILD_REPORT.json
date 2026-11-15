@@ -1,0 +1,7 @@
+{
+ "layers_requested": 605,
+ "layers_written": 605,
+ "countries": 232,
+ "failures": [],
+ "note": "Pruned to ADM0/ADM1/ADM2; risky-license layers removed; see NOTICE.md"
+}
