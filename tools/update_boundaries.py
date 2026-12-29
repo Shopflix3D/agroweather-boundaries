@@ -21,6 +21,12 @@ MAX_DOWNLOAD_BYTES = 30 * 1024 * 1024
 USER_AGENT = 'AgroWeather-boundaries-updater/1.0 (data attribution: geoBoundaries)'
 
 
+# Níveis administrativos que o aplicativo realmente desenha. Qualquer nível
+# fora desta lista é ignorado pelo atualizador, mesmo que apareça no
+# manifesto ou no catálogo remoto.
+SUPPORTED_LEVELS = ('ADM0', 'ADM1', 'ADM2')
+
+
 def get_bytes(url: str, limit: int = MAX_DOWNLOAD_BYTES) -> bytes:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != 'https' or not parsed.hostname:
@@ -83,6 +89,14 @@ def validate_geojson(obj: object) -> dict:
     return {'features': len(features), 'points': point_count}
 
 
+def feature_count_changed(old_count: int, new_count: int) -> bool:
+    """True when a layer changed meaning (e.g. provinces replaced by counties)."""
+    if old_count <= 0:
+        return False
+    ratio = new_count / old_count
+    return ratio > 1.25 or ratio < 0.8
+
+
 def remote_catalog(data: object) -> dict:
     if isinstance(data, dict):
         data = [data]
@@ -102,6 +116,10 @@ def remote_catalog(data: object) -> dict:
     return result
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from simplify_geojson import simplify_collection  # noqa: E402
+
+
 def run(root: Path, max_updates: int) -> int:
     manifest_path = root / 'manifest.json'
     attrib_path = root / 'ATTRIBUTION.json'
@@ -113,11 +131,15 @@ def run(root: Path, max_updates: int) -> int:
         raise ValueError('Unexpected existing manifest or attribution schema')
     old_by_key = {(row.get('iso3'), row.get('level')): row for row in attribution}
     source = remote_catalog(json.loads(get_bytes(API, 15 * 1024 * 1024)))
-    updated, errors, unchanged = [], [], 0
+    updated, errors, skipped, unchanged = [], [], [], 0
     # Scan all known layers; do not silently add ADM levels that were not reviewed.
     for iso2, c in sorted(manifest['countries'].items()):
         iso3 = c.get('iso3')
         for level in sorted(c.get('levels', [])):
+            # O aplicativo desenha no máximo o nível municipal (ADM2). Níveis
+            # mais finos custavam 275 MB no repositório e nunca eram lidos.
+            if level not in SUPPORTED_LEVELS:
+                continue
             key = (iso3, level)
             info = source.get(key)
             old = old_by_key.get(key)
@@ -143,6 +165,10 @@ def run(root: Path, max_updates: int) -> int:
                 if not dest.is_file():
                     raise ValueError(f'Existing layer path not found: {dest}')
                 # Compare the new metadata to the existing license; review via PR.
+                old_features = len(json.loads(dest.read_text(encoding='utf-8')).get('features', []))
+                if feature_count_changed(old_features, shape['features']):
+                    skipped.append(f'{iso3}/{level}: feature count {old_features} -> {shape["features"]}; layer meaning may have changed, NOT updated (review manually)')
+                    continue
                 license_name = str(info.get('boundaryLicense') or '')
                 previous_id = old.get('boundaryID')
                 new_record = {
@@ -154,10 +180,13 @@ def run(root: Path, max_updates: int) -> int:
                     'licenseDetail': str(info.get('licenseDetail') or old.get('licenseDetail') or ''),
                     'sourceURL': url,
                 }
-                dest.write_text(json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
-                sys.path.insert(0, str(Path(__file__).resolve().parent))
-                import simplify_geojson
-                simplify_geojson.process(dest, 3_000_000)
+                # Simplifica ANTES de gravar: sem isto, cada atualização
+                # semanal devolveria geometria bruta ao repositório e
+                # desfaria a redução de 485 MB para 75 MB.
+                simplified = simplify_collection(value, level)
+                if simplified is None:
+                    raise ValueError(f'Could not simplify {iso3}/{level}')
+                dest.write_text(simplified[0] + '\n', encoding='utf-8')
                 old.update(new_record)
                 updated.append({'layer': f'{iso3}/{level}', 'old_boundary_id': previous_id, 'new_boundary_id': info['boundaryID'], 'features': shape['features'], 'points': shape['points'], 'license': new_record['license']})
             except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
@@ -166,7 +195,7 @@ def run(root: Path, max_updates: int) -> int:
         manifest['generated_utc'] = dt.datetime.now(dt.timezone.utc).isoformat()
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
         attrib_path.write_text(json.dumps(attribution, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
-    summary = {'remote_available': len(source), 'unchanged': unchanged, 'updated': updated, 'errors': errors, 'max_updates': max_updates, 'requires_human_approval': True}
+    summary = {'remote_available': len(source), 'unchanged': unchanged, 'updated': updated, 'errors': errors, 'skipped_for_review': skipped, 'max_updates': max_updates, 'requires_human_approval': True}
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     summary_path = os.getenv('GITHUB_STEP_SUMMARY')
     if summary_path:
@@ -174,6 +203,8 @@ def run(root: Path, max_updates: int) -> int:
             out.write(f'## geoBoundaries scan\n\nRemote entries: {len(source)} · unchanged: {unchanged} · updated in proposed PR: {len(updated)} · warnings: {len(errors)}\n\n')
             if updated:
                 out.write('Updates are **not published** until the PR is reviewed and merged.\n')
+            for item in skipped[:20]:
+                out.write(f'- skipped (needs manual review): {item}\n')
             for item in errors[:20]:
                 out.write(f'- ⚠️ {item}\n')
     return 0 if not errors else 2
